@@ -23,7 +23,10 @@ import {
   Shield,
   Trash2,
   Clock,
-  RotateCcw
+  RotateCcw,
+  Fingerprint,
+  Copy,
+  Check
 } from 'lucide-react';
 import { api } from '../api';
 import type { Farmer, Farm, FarmerOverview } from '../api';
@@ -80,6 +83,39 @@ export default function Farmers() {
   const [terminateReason, setTerminateReason] = useState('');
   const [terminating, setTerminating] = useState(false);
   const [terminateMessage, setTerminateMessage] = useState<string | null>(null);
+
+  // Assisted Biometric Setup Link modal state (for illiterate farmers)
+  const [biometricLinkModal, setBiometricLinkModal] = useState<{
+    farmerName: string;
+    farmerPhone: string;
+    setupUrl: string;
+    expiresAt: string;
+  } | null>(null);
+  const [biometricLinkLoading, setBiometricLinkLoading] = useState(false);
+  const [copiedBioLink, setCopiedBioLink] = useState(false);
+
+  const handleIssueFarmerBiometricLink = async (farmer: Farmer) => {
+    setBiometricLinkLoading(true);
+    setCopiedBioLink(false);
+    try {
+      const res = await api.adminIssueFarmerBiometricToken(farmer.id);
+      if (res?.success && res.data?.enrollment_token) {
+        const setupUrl = `${window.location.origin}/login?enroll_token=${encodeURIComponent(res.data.enrollment_token)}`;
+        setBiometricLinkModal({
+          farmerName: res.data.farmer_name || farmer.name || 'Farmer',
+          farmerPhone: res.data.farmer_phone || farmer.phone || '',
+          setupUrl,
+          expiresAt: res.data.expires_at,
+        });
+      } else {
+        alert(res?.error?.message || 'फ़िंगरप्रिंट लिंक तैयार नहीं हो सका');
+      }
+    } catch (err: any) {
+      alert(err.response?.data?.error?.message || err.message || 'फ़िंगरप्रिंट लिंक तैयार करने में समस्या आई');
+    } finally {
+      setBiometricLinkLoading(false);
+    }
+  };
 
   const loadArchivedFarmers = async () => {
     setLoadingArchived(true);
@@ -973,20 +1009,32 @@ export default function Farmers() {
                 </button>
 
                 {!selectedFarmer.is_deleted ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTerminateFarmerTarget(selectedFarmer);
-                      setShowTerminateModal(true);
-                      setTerminateReason('');
-                      setTerminateMessage(null);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 hover:text-rose-900 border border-rose-300 rounded-xl text-xs font-bold transition-all shadow-2xs cursor-pointer"
-                    title="Terminate Farmer Account"
-                  >
-                    <Trash2 size={13} className="text-rose-600" />
-                    <span>खाता समाप्त करें (Terminate)</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleIssueFarmerBiometricLink(selectedFarmer)}
+                      disabled={biometricLinkLoading}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-xl text-xs font-bold transition-all shadow-2xs cursor-pointer disabled:opacity-50"
+                      title="Generate 10-minute 1-tap fingerprint enrollment link for illiterate farmer"
+                    >
+                      <Fingerprint size={13} className="text-emerald-700" />
+                      <span>{biometricLinkLoading ? 'बन रहा है...' : 'फ़िंगरप्रिंट सेटअप लिंक'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTerminateFarmerTarget(selectedFarmer);
+                        setShowTerminateModal(true);
+                        setTerminateReason('');
+                        setTerminateMessage(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 hover:text-rose-900 border border-rose-300 rounded-xl text-xs font-bold transition-all shadow-2xs cursor-pointer"
+                      title="Terminate Farmer Account"
+                    >
+                      <Trash2 size={13} className="text-rose-600" />
+                      <span>खाता समाप्त करें (Terminate)</span>
+                    </button>
+                  </div>
                 ) : null}
               </div>
 
@@ -1542,6 +1590,69 @@ export default function Farmers() {
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* ─────────────────────────────────────────────────────────────
+          MODAL: ADMIN-ASSISTED FARMER FINGERPRINT SETUP LINK (10-MIN TTL)
+         ───────────────────────────────────────────────────────────── */}
+      {biometricLinkModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-6 space-y-4 border border-slate-200">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-emerald-100 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                  <Fingerprint size={20} />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">1-टैप फ़िंगरप्रिंट सेटअप लिंक</h3>
+                  <p className="text-[11px] text-slate-500">Single-Use • Valid for 10 Minutes</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBiometricLinkModal(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="text-xs text-slate-700 space-y-2">
+              <p>
+                किसान <strong>{biometricLinkModal.farmerName}</strong> ({biometricLinkModal.farmerPhone}) के फ़ोन पर यह लिंक <strong>Chrome / Safari</strong> में खोलें। किसान को केवल एक हरा बटन दबाकर अंगूठा लगाना होगा:
+              </p>
+              <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono text-[11px] break-all text-slate-800 select-all">
+                {biometricLinkModal.setupUrl}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(biometricLinkModal.setupUrl);
+                  setCopiedBioLink(true);
+                  setTimeout(() => setCopiedBioLink(false), 2500);
+                }}
+                className="flex-1 py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {copiedBioLink ? <Check size={14} /> : <Copy size={14} />}
+                <span>{copiedBioLink ? 'लिंक कॉपी हुआ!' : 'लिंक कॉपी करें (Copy Link)'}</span>
+              </button>
+              <a
+                href={`https://wa.me/${biometricLinkModal.farmerPhone.replace(/\D/g, '')}?text=${encodeURIComponent(
+                  `AgriShield फ़िंगरप्रिंट लॉगिन जोड़ने के लिए Chrome में खोलें: ${biometricLinkModal.setupUrl}`
+                )}`}
+                target="_blank"
+                rel="noreferrer"
+                className="py-2.5 px-3 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <span>WhatsApp</span>
+                <ExternalLink size={13} />
+              </a>
+            </div>
           </div>
         </div>
       )}

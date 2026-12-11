@@ -11,9 +11,19 @@ class Settings(BaseSettings):
     DATABASE_URL: str = ""
 
     # JWT Auth — loaded from .env
+    ENVIRONMENT: str = "development"  # "development" | "production"
     SECRET_KEY: str = "supersecretkey"
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 8  # 8 days
+
+    # CORS (comma-separated allowed origins in production; empty = dev wildcard)
+    CORS_ALLOWED_ORIGINS: str = ""
+
+    # WebAuthn / FIDO2 Fingerprint Passkeys
+    WEBAUTHN_RP_ID: str = "localhost"
+    WEBAUTHN_RP_NAME: str = "AgriShield"
+    WEBAUTHN_ALLOWED_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+    WEBAUTHN_CHALLENGE_TTL_SECONDS: int = 180
 
     # Google OAuth 2.0 & OTP Mode
     GOOGLE_CLIENT_ID: str = ""

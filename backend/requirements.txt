@@ -23,4 +23,5 @@ pymupdf>=1.24.0
 pypdf>=4.0.0
 google-auth>=2.0.0
 Pillow>=10.0.0
+webauthn>=2.1.0
 

@@ -619,6 +619,55 @@ export const api = {
     return res.data;
   },
 
+  webauthnRegisterOptions: async (deviceLabel?: string): Promise<Envelope<{ challenge_id: string; options: any }>> => {
+    const res = await apiClient.post('/auth/webauthn/register/options', { device_label: deviceLabel });
+    return res.data;
+  },
+
+  webauthnRegisterVerify: async (payload: { challenge_id: string; credential: any; device_label?: string }): Promise<Envelope<{ enrolled: boolean; credential: any; message: string }>> => {
+    api.invalidateCache();
+    const res = await apiClient.post('/auth/webauthn/register/verify', payload);
+    return res.data;
+  },
+
+  webauthnAssistedRegisterOptions: async (enrollmentToken: string): Promise<Envelope<{ challenge_id: string; options: any; farmer: { name: string; masked_phone: string } }>> => {
+    const res = await apiClient.post('/auth/webauthn/assisted/register/options', { enrollment_token: enrollmentToken });
+    return res.data;
+  },
+
+  webauthnAssistedRegisterVerify: async (payload: { enrollment_token: string; challenge_id: string; credential: any; device_label?: string }): Promise<Envelope<{ enrolled: boolean; access_token: string; user: User; message: string }>> => {
+    api.invalidateCache();
+    const res = await apiClient.post('/auth/webauthn/assisted/register/verify', payload);
+    return res.data;
+  },
+
+  webauthnLoginOptions: async (portalMode: 'farmer' | 'admin', identifier?: string): Promise<Envelope<{ challenge_id: string; options: any }>> => {
+    const res = await apiClient.post('/auth/webauthn/login/options', { portal_mode: portalMode, identifier });
+    return res.data;
+  },
+
+  webauthnLoginVerify: async (payload: { challenge_id: string; portal_mode: 'farmer' | 'admin'; credential: any }): Promise<Envelope<{ user: User; access_token: string; auth_method: string }>> => {
+    api.invalidateCache();
+    const res = await apiClient.post('/auth/webauthn/login/verify', payload);
+    return res.data;
+  },
+
+  webauthnListCredentials: async (): Promise<Envelope<{ credentials: Array<{ id: string; device_label: string; is_active: boolean; created_at: string | null; last_used_at: string | null; revoked_at: string | null }> }>> => {
+    const res = await apiClient.get('/auth/webauthn/credentials');
+    return res.data;
+  },
+
+  webauthnRevokeCredential: async (credentialRecordId: string): Promise<Envelope<{ revoked: boolean; id: string; message: string }>> => {
+    api.invalidateCache();
+    const res = await apiClient.delete(`/auth/webauthn/credentials/${credentialRecordId}`);
+    return res.data;
+  },
+
+  adminIssueFarmerBiometricToken: async (farmerId: string): Promise<Envelope<{ enrollment_token: string; expires_at: string; ttl_minutes: number; farmer_id: string; farmer_name: string; farmer_phone: string }>> => {
+    const res = await apiClient.post(`/admin/farmers/${farmerId}/biometric-enrollment-token`);
+    return res.data;
+  },
+
   getAdminStats: async (): Promise<Envelope<AdminStats>> => {
     try {
       const res = await apiClient.get('/admin/stats');

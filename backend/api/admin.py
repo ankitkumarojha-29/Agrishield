@@ -16,6 +16,7 @@ from db.models import (
 from api.auth import get_admin_user
 from core.network import get_client_ip, get_user_agent
 from services.account_retention_service import generate_section_63_bsa_dossier, log_audit_event
+from services.webauthn_service import create_assisted_enrollment_token, deactivate_user_credentials
 
 router = APIRouter()
 
@@ -367,6 +368,8 @@ async def admin_terminate_farmer(
     farmer.deleted_ip = client_ip
     farmer.deletion_reason = (req.reason or "").strip() or f"Account terminated by administrator {admin.email} under platform policy"
 
+    await deactivate_user_credentials(db, farmer.id)
+
     await log_audit_event(
         db,
         action="ACCOUNT_TERMINATED_BY_ADMIN",
@@ -392,6 +395,52 @@ async def admin_terminate_farmer(
         "retention_days": 180,
         "purge_scheduled_at": purge_date.isoformat(),
         "message": f"किसान '{farmer.name}' का खाता 180 दिनों की वैधानिक अवधि के लिए बंद कर दिया गया है।"
+    })
+
+@router.post("/farmers/{farmer_id}/biometric-enrollment-token")
+async def generate_farmer_biometric_enrollment_token(
+    farmer_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_admin_user),
+):
+    """
+    Generates a single-use 10-minute biometric enrollment token for an existing verified farmer
+    so an illiterate farmer can bind their phone's fingerprint with zero typing.
+    """
+    try:
+        f_uuid = uuid.UUID(farmer_id)
+    except ValueError:
+        return _error("VALIDATION_ERROR", "Invalid farmer UUID")
+
+    farmer = await db.get(User, f_uuid)
+    if not farmer or farmer.role != UserRole.FARMER:
+        return _error("FARMER_NOT_FOUND", "Farmer account not found", 404)
+
+    if getattr(farmer, "is_deleted", False):
+        return _error("FORBIDDEN", "Cannot generate biometric enrollment link for a deleted/quarantined farmer account.", 403)
+
+    if not farmer.phone:
+        return _error("VALIDATION_ERROR", "Farmer must have a registered mobile phone number before biometric enrollment.", 400)
+
+    raw_token, expires_at = await create_assisted_enrollment_token(db, farmer=farmer, admin=admin, ttl_minutes=10)
+
+    await log_audit_event(
+        db,
+        action="ADMIN_ISSUED_BIOMETRIC_ENROLL_TOKEN",
+        user_id=farmer.id,
+        ip_address=get_client_ip(request),
+        user_agent=get_user_agent(request),
+        details={"issued_by_admin": admin.email, "admin_id": str(admin.id), "expires_at": expires_at.isoformat()},
+    )
+
+    return _ok({
+        "enrollment_token": raw_token,
+        "expires_at": expires_at.isoformat() + "Z",
+        "ttl_minutes": 10,
+        "farmer_id": str(farmer.id),
+        "farmer_name": farmer.name,
+        "farmer_phone": farmer.phone,
     })
 
 @router.get("/farmers/{farmer_id}/audit-dossier")
