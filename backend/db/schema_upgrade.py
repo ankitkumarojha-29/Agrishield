@@ -45,7 +45,59 @@ async def ensure_schema_upgrades():
         """,
         "CREATE INDEX IF NOT EXISTS idx_audit_logs_user_id ON audit_logs(user_id);",
         "CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);",
-        "CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);"
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);",
+
+        # FIDO2 / WebAuthn Fingerprint Passkey Credentials
+        """
+        CREATE TABLE IF NOT EXISTS webauthn_credentials (
+            id UUID PRIMARY KEY,
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            credential_id VARCHAR(512) UNIQUE NOT NULL,
+            public_key BYTEA NOT NULL,
+            sign_count INTEGER NOT NULL DEFAULT 0,
+            transports JSONB,
+            aaguid VARCHAR(64),
+            device_label VARCHAR(120),
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            last_used_at TIMESTAMP,
+            revoked_at TIMESTAMP
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_webauthn_creds_user_id ON webauthn_credentials(user_id);",
+        "CREATE INDEX IF NOT EXISTS idx_webauthn_creds_cred_id ON webauthn_credentials(credential_id);",
+        "CREATE INDEX IF NOT EXISTS idx_webauthn_creds_active ON webauthn_credentials(is_active);",
+
+        # Single-use WebAuthn challenges
+        """
+        CREATE TABLE IF NOT EXISTS webauthn_challenges (
+            id UUID PRIMARY KEY,
+            challenge VARCHAR(256) UNIQUE NOT NULL,
+            ceremony VARCHAR(32) NOT NULL,
+            user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+            expected_role VARCHAR(20),
+            expires_at TIMESTAMP NOT NULL,
+            consumed_at TIMESTAMP,
+            ip_address VARCHAR(45),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_exp ON webauthn_challenges(expires_at);",
+
+        # Single-use Admin-assisted biometric enrollment tokens
+        """
+        CREATE TABLE IF NOT EXISTS biometric_enrollment_tokens (
+            id UUID PRIMARY KEY,
+            token_hash VARCHAR(128) UNIQUE NOT NULL,
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_by_admin_id UUID REFERENCES users(id) ON DELETE SET NULL,
+            expires_at TIMESTAMP NOT NULL,
+            consumed_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_bio_enroll_tokens_hash ON biometric_enrollment_tokens(token_hash);",
+        "CREATE INDEX IF NOT EXISTS idx_bio_enroll_tokens_exp ON biometric_enrollment_tokens(expires_at);"
     ]
 
     try:

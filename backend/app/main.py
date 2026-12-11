@@ -9,14 +9,24 @@ from api import auth, farms, weather, satellite, ai, notifications, admin, files
 
 app = FastAPI(title=settings.PROJECT_NAME, openapi_url=f"{settings.API_V1_STR}/openapi.json")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_origin_regex=r"https?://.*",
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_cors_origins = [o.strip() for o in (settings.CORS_ALLOWED_ORIGINS or "").split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+else:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_origin_regex=r"https?://.*",
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 UPLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")
@@ -109,6 +119,12 @@ async def start_periodic_farm_monitor():
     import asyncio
     import logging
     app_logger = logging.getLogger("agrishield.main")
+
+    # Security guard: warn or block insecure default SECRET_KEY
+    if settings.SECRET_KEY in ("", "supersecretkey", "replace-with-a-secure-random-secret-key"):
+        if (settings.ENVIRONMENT or "development").strip().lower() == "production":
+            raise RuntimeError("SECURITY VIOLATION: SECRET_KEY must be set to a strong random secret in production.")
+        app_logger.warning("SECURITY NOTICE: Using default SECRET_KEY in development mode. Set a strong SECRET_KEY in production.")
 
     # Ensure all database schema upgrades (regulatory audit columns, tables) exist idempotently
     try:

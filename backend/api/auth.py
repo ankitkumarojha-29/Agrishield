@@ -8,8 +8,9 @@ and user profile management.
 import uuid
 import secrets
 import logging
+import time
 from datetime import datetime, timedelta
-from typing import Optional, Dict
+from typing import Optional, Dict, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status, Header, Request
 from pydantic import BaseModel
@@ -17,8 +18,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from db.session import get_db
-from db.models import User, UserRole, Notification, NotificationType
-from core.security import create_access_token, verify_password, get_password_hash, decode_access_token
+from db.models import User, UserRole, Notification, NotificationType, WebAuthnCredential
+from core.security import create_access_token, verify_password, get_password_hash, decode_access_token, decode_access_token_payload
+from services.webauthn_service import (
+    WebAuthnServiceError,
+    build_login_options,
+    build_registration_options,
+    consume_assisted_enrollment_token,
+    deactivate_user_credentials,
+    enforce_rate_limit,
+    resolve_assisted_enrollment_token,
+    verify_and_store_registration,
+    verify_login_assertion,
+)
 from core.config import settings
 from core.network import get_client_ip, get_user_agent
 from core.validators import (
@@ -112,6 +124,32 @@ class ConfirmAccountRestoreRequest(BaseModel):
     otp: str
     reason: Optional[str] = None
 
+class WebAuthnRegisterOptionsRequest(BaseModel):
+    device_label: Optional[str] = None
+
+class WebAuthnRegisterVerifyRequest(BaseModel):
+    challenge_id: str
+    credential: Dict[str, Any]
+    device_label: Optional[str] = None
+
+class WebAuthnAssistedOptionsRequest(BaseModel):
+    enrollment_token: str
+
+class WebAuthnAssistedVerifyRequest(BaseModel):
+    enrollment_token: str
+    challenge_id: str
+    credential: Dict[str, Any]
+    device_label: Optional[str] = None
+
+class WebAuthnLoginOptionsRequest(BaseModel):
+    portal_mode: str = "farmer"
+    identifier: Optional[str] = None
+
+class WebAuthnLoginVerifyRequest(BaseModel):
+    challenge_id: str
+    portal_mode: str = "farmer"
+    credential: Dict[str, Any]
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # SECTION: ENVELOPE AND ERROR HELPERS
@@ -126,14 +164,36 @@ def _ok(data: any):
         "error": None
     }
 
-def _error(code: str, message: str, status_code: int = 400):
+def _error(code: str, message: str, status_code: int = 400, details: Optional[Dict[str, Any]] = None):
     """Raises standardized HTTPException adhering to the openapi.yaml envelope."""
+    err_obj: Dict[str, Any] = {"code": code, "message": message}
+    if details:
+        err_obj["details"] = details
     raise HTTPException(status_code=status_code, detail={
         "success": False,
         "data": None,
         "meta": {"request_id": str(uuid.uuid4()), "timestamp": datetime.utcnow().isoformat()},
-        "error": {"code": code, "message": message}
+        "error": err_obj
     })
+
+def _require_recent_session(authorization: Optional[str], max_age_seconds: int = 1800) -> None:
+    """Step-up freshness guard for sensitive biometric credential changes."""
+    if not authorization or not authorization.startswith("Bearer "):
+        _error("AUTH_REQUIRED", "Missing or invalid Authorization header", 401)
+    token = authorization.split(" ")[1]
+    try:
+        payload = decode_access_token_payload(token)
+        iat = payload.get("iat")
+        if iat is not None and (int(time.time()) - int(iat)) > max_age_seconds:
+            _error(
+                "STEPUP_REQUIRED",
+                "सुरक्षा जांच: डिवाइस फ़िंगरप्रिंट बदलने के लिए कृपया दोबारा लॉगिन करें। (For your security, please re-login before modifying biometric devices.)",
+                401,
+            )
+    except HTTPException as he:
+        if isinstance(he.detail, dict):
+            raise
+        _error("AUTH_REQUIRED", "Invalid or expired access token", 401)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -289,6 +349,9 @@ async def verify_otp(req: VerifyOtpRequest, request: Request, db: AsyncSession =
     # OTP is verified. Register or log in farmer
     result = await db.execute(select(User).where(User.phone == phone_normalized))
     user = result.scalar_one_or_none()
+
+    if user and user.role == UserRole.ADMIN:
+        _error("FORBIDDEN", "Administrator accounts cannot log in via the Farmer OTP portal.", 403)
     
     if user and getattr(user, "is_deleted", False):
         _error(
@@ -345,7 +408,7 @@ async def verify_otp(req: VerifyOtpRequest, request: Request, db: AsyncSession =
         details={"phone": phone_normalized, "is_new_user": is_new_user}
     )
             
-    access_token = create_access_token(str(user.id))
+    access_token = create_access_token(str(user.id), auth_method="otp", role=user.role.value)
     OTP_STORE.pop(phone_normalized, None)
     
     return _ok({
@@ -403,7 +466,7 @@ async def google_auth(req: GoogleAuthRequest, request: Request, db: AsyncSession
             details={"google_id": google_id, "email": email}
         )
 
-        access_token = create_access_token(str(user.id))
+        access_token = create_access_token(str(user.id), auth_method="google", role=user.role.value)
         return _ok({
             "status": "AUTHENTICATED",
             "is_linked": True,
@@ -494,6 +557,8 @@ async def google_link_phone(req: GoogleLinkPhoneRequest, request: Request, db: A
     user_agent = get_user_agent(request)
 
     if existing_by_phone:
+        if existing_by_phone.role == UserRole.ADMIN:
+            _error("FORBIDDEN", "Administrator accounts cannot be linked via the Farmer Google flow.", 403)
         # Existing farmer found! Safely bind the Google identity to this permanent account
         user = existing_by_phone
         user.google_id = google_id
@@ -555,7 +620,7 @@ async def google_link_phone(req: GoogleLinkPhoneRequest, request: Request, db: A
         details={"phone": phone_normalized, "google_id": google_id, "is_new_user": is_new_user}
     )
 
-    access_token = create_access_token(str(user.id))
+    access_token = create_access_token(str(user.id), auth_method="google", role=user.role.value)
     OTP_STORE.pop(phone_normalized, None)
 
     return _ok({
@@ -665,6 +730,9 @@ async def register_or_login(req: RegisterOrLoginRequest, request: Request, db: A
         
     result = await db.execute(select(User).where(User.phone == phone_normalized))
     user = result.scalar_one_or_none()
+
+    if user and user.role == UserRole.ADMIN:
+        _error("FORBIDDEN", "Administrator accounts cannot log in via the Farmer portal.", 403)
     
     if user and getattr(user, "is_deleted", False):
         _error(
@@ -814,7 +882,7 @@ async def admin_login(req: AdminLoginRequest, request: Request, db: AsyncSession
         details={"email": user.email}
     )
 
-    access_token = create_access_token(str(user.id))
+    access_token = create_access_token(str(user.id), auth_method="pwd", role=user.role.value)
     return _ok({
         "user": {
             "id": str(user.id),
@@ -1197,6 +1265,9 @@ async def confirm_delete_account(
     current_user.deleted_ip = client_ip
     current_user.deletion_reason = (req.reason or "").strip() or "Self-requested deletion by farmer under DPDP Act 2023 Sec 12"
 
+    # Immediately revoke all registered fingerprint passkeys on account deletion
+    await deactivate_user_credentials(db, current_user.id)
+
     await log_audit_event(
         db,
         action="ACCOUNT_DELETED_BY_FARMER",
@@ -1358,4 +1429,383 @@ async def confirm_account_restore(
             "आपका खाता पुनर्बहाली अनुरोध सफलतापूर्वक दर्ज कर लिया गया है। "
             "सुरक्षा एवं कानूनी समीक्षा के उपरांत व्यवस्थापक (Admin) द्वारा इसे अनुमोदित किया जाएगा।"
         )
+    })
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SECTION: FIDO2 / WEBAUTHN BIOMETRIC FINGERPRINT AUTHENTICATION
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _serialize_user_auth_payload(user: User) -> Dict[str, Any]:
+    return {
+        "id": str(user.id),
+        "phone": user.phone,
+        "name": user.name,
+        "email": user.email,
+        "google_id": user.google_id,
+        "role": user.role.value,
+        "is_approved": user.is_approved,
+        "avatar_url": user.avatar_url,
+    }
+
+
+@router.post("/webauthn/register/options")
+async def webauthn_register_options(
+    req: WebAuthnRegisterOptionsRequest,
+    request: Request,
+    authorization: str = Header(None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Generates WebAuthn passkey registration options for an authenticated Farmer or approved Admin."""
+    client_ip = get_client_ip(request)
+    try:
+        enforce_rate_limit(client_ip, "webauthn_reg_opts", max_requests=20, window_seconds=60)
+        _require_recent_session(authorization, max_age_seconds=1800)
+        if current_user.role == UserRole.ADMIN and not current_user.is_approved:
+            _error("FORBIDDEN", "Administrator account must be approved before enrolling biometric login.", 403)
+        if current_user.role == UserRole.FARMER and not current_user.phone:
+            _error("VALIDATION_ERROR", "A verified mobile phone number is required before adding fingerprint login.", 400)
+
+        challenge_id, options = await build_registration_options(
+            db=db,
+            user=current_user,
+            ceremony="register",
+            ip_address=client_ip,
+        )
+        return _ok({"challenge_id": challenge_id, "options": options})
+    except WebAuthnServiceError as we:
+        _error(we.code, we.message, we.status_code, we.details)
+
+
+@router.post("/webauthn/register/verify")
+async def webauthn_register_verify(
+    req: WebAuthnRegisterVerifyRequest,
+    request: Request,
+    authorization: str = Header(None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Verifies WebAuthn attestation and binds the passkey credential to the authenticated user."""
+    client_ip = get_client_ip(request)
+    user_agent = get_user_agent(request)
+    try:
+        enforce_rate_limit(client_ip, "webauthn_reg_verify", max_requests=20, window_seconds=60)
+        _require_recent_session(authorization, max_age_seconds=1800)
+        if current_user.role == UserRole.ADMIN and not current_user.is_approved:
+            _error("FORBIDDEN", "Administrator account must be approved before enrolling biometric login.", 403)
+
+        cred = await verify_and_store_registration(
+            db=db,
+            user=current_user,
+            challenge_id=req.challenge_id,
+            credential_payload=req.credential,
+            expected_ceremony="register",
+            user_agent=user_agent,
+            device_label=req.device_label,
+        )
+
+        db.add(Notification(
+            user_id=current_user.id,
+            type=NotificationType.SYSTEM_ALERT,
+            message=f"🔐 सुरक्षा सूचना: आपके AgriShield खाते में नया फ़िंगरप्रिंट डिवाइस '{cred.device_label}' जोड़ा गया है।",
+        ))
+        await db.commit()
+
+        await log_audit_event(
+            db,
+            action="BIOMETRIC_CREDENTIAL_ENROLLED",
+            user_id=current_user.id,
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details={"credential_record_id": str(cred.id), "device_label": cred.device_label, "role": current_user.role.value},
+        )
+
+        return _ok({
+            "enrolled": True,
+            "credential": {
+                "id": str(cred.id),
+                "device_label": cred.device_label,
+                "is_active": cred.is_active,
+                "created_at": _format_iso_utc(cred.created_at),
+            },
+            "message": "फ़िंगरप्रिंट लॉगिन सफलतापूर्वक जुड़ गया है! अगली बार आप 1-टैप में लॉगिन कर सकते हैं।",
+        })
+    except WebAuthnServiceError as we:
+        _error(we.code, we.message, we.status_code, we.details)
+
+
+@router.post("/webauthn/assisted/register/options")
+async def webauthn_assisted_register_options(
+    req: WebAuthnAssistedOptionsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Generates WebAuthn options for an Admin-assisted 1-time farmer biometric setup link/QR."""
+    client_ip = get_client_ip(request)
+    try:
+        enforce_rate_limit(client_ip, "webauthn_assisted_opts", max_requests=20, window_seconds=60)
+        _, farmer = await resolve_assisted_enrollment_token(db, req.enrollment_token)
+        challenge_id, options = await build_registration_options(
+            db=db,
+            user=farmer,
+            ceremony="assisted_register",
+            ip_address=client_ip,
+        )
+        masked_phone = f"******{farmer.phone[-4:]}" if farmer.phone and len(farmer.phone) >= 4 else "Verified"
+        return _ok({
+            "challenge_id": challenge_id,
+            "options": options,
+            "farmer": {
+                "name": farmer.name or "Farmer",
+                "masked_phone": masked_phone,
+            },
+        })
+    except WebAuthnServiceError as we:
+        _error(we.code, we.message, we.status_code, we.details)
+
+
+@router.post("/webauthn/assisted/register/verify")
+async def webauthn_assisted_register_verify(
+    req: WebAuthnAssistedVerifyRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Consumes the single-use Admin-assisted enrollment token, stores the passkey, and logs the farmer in."""
+    client_ip = get_client_ip(request)
+    user_agent = get_user_agent(request)
+    try:
+        enforce_rate_limit(client_ip, "webauthn_assisted_verify", max_requests=20, window_seconds=60)
+        farmer = await consume_assisted_enrollment_token(db, req.enrollment_token)
+
+        cred = await verify_and_store_registration(
+            db=db,
+            user=farmer,
+            challenge_id=req.challenge_id,
+            credential_payload=req.credential,
+            expected_ceremony="assisted_register",
+            user_agent=user_agent,
+            device_label=req.device_label,
+        )
+
+        farmer.last_login_ip = client_ip
+        db.add(Notification(
+            user_id=farmer.id,
+            type=NotificationType.SYSTEM_ALERT,
+            message=f"🔐 सुरक्षा सूचना: आपका फ़ोन '{cred.device_label}' फ़िंगरप्रिंट लॉगिन के लिए सफलतापूर्वक जुड़ गया है।",
+        ))
+        await db.commit()
+
+        await log_audit_event(
+            db,
+            action="FARMER_BIOMETRIC_ASSISTED_ENROLL",
+            user_id=farmer.id,
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details={"credential_record_id": str(cred.id), "device_label": cred.device_label},
+        )
+
+        access_token = create_access_token(str(farmer.id), auth_method="webauthn", role=farmer.role.value)
+        return _ok({
+            "enrolled": True,
+            "access_token": access_token,
+            "user": _serialize_user_auth_payload(farmer),
+            "message": "आपका अंगूठा सफलतापूर्वक जुड़ गया है और आप लॉगिन हो गए हैं!",
+        })
+    except WebAuthnServiceError as we:
+        _error(we.code, we.message, we.status_code, we.details)
+
+
+@router.post("/webauthn/login/options")
+async def webauthn_login_options(
+    req: WebAuthnLoginOptionsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Issues a single-use WebAuthn authentication challenge for Farmer or Admin fingerprint login."""
+    client_ip = get_client_ip(request)
+    try:
+        enforce_rate_limit(client_ip, "webauthn_login_opts", max_requests=30, window_seconds=60)
+        portal_mode = (req.portal_mode or "farmer").strip().lower()
+        challenge_id, options = await build_login_options(
+            db=db,
+            portal_mode=portal_mode,
+            identifier=req.identifier,
+            ip_address=client_ip,
+        )
+        return _ok({"challenge_id": challenge_id, "options": options})
+    except WebAuthnServiceError as we:
+        _error(we.code, we.message, we.status_code, we.details)
+
+
+@router.post("/webauthn/login/verify")
+async def webauthn_login_verify(
+    req: WebAuthnLoginVerifyRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Verifies WebAuthn login assertion, checks clone counter, enforces portal role isolation,
+    checks 180-day DPDP quarantine and Admin 7-day approval rules, and issues JWT.
+    """
+    client_ip = get_client_ip(request)
+    user_agent = get_user_agent(request)
+    portal_mode = (req.portal_mode or "farmer").strip().lower()
+
+    try:
+        enforce_rate_limit(client_ip, "webauthn_login_verify", max_requests=30, window_seconds=60)
+        user, cred = await verify_login_assertion(
+            db=db,
+            challenge_id=req.challenge_id,
+            credential_payload=req.credential,
+            portal_mode=portal_mode,
+        )
+    except WebAuthnServiceError as we:
+        if we.code == "BIOMETRIC_CLONE_DETECTED":
+            uid_str = we.details.get("user_id")
+            try:
+                uid = uuid.UUID(uid_str) if uid_str else None
+            except Exception:
+                uid = None
+            await log_audit_event(
+                db,
+                action="BIOMETRIC_CLONE_DETECTED",
+                user_id=uid,
+                ip_address=client_ip,
+                user_agent=user_agent,
+                details=we.details,
+            )
+        _error(we.code, we.message, we.status_code, we.details)
+
+    # Check DPDP 180-day quarantine after valid cryptographic assertion
+    if getattr(user, "is_deleted", False):
+        await log_audit_event(
+            db,
+            action="BIOMETRIC_BLOCKED_DELETED_USER",
+            user_id=user.id,
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details={"portal_mode": portal_mode},
+        )
+        _error(
+            "ACCOUNT_DELETED",
+            "यह खाता 180 दिनों के वैधानिक ऑडिट हेतु सुरक्षित एवं निष्क्रिय है। (This account has been deleted and is quarantined for 180-day statutory audit under Indian law).",
+            403,
+            details={"quarantined_phone": user.phone} if user.phone else None,
+        )
+
+    # Check Admin 7-day approval state (identical to /auth/login)
+    if user.role == UserRole.ADMIN and not user.is_approved:
+        now = datetime.utcnow()
+        created_at = _to_naive_utc(user.created_at)
+        cutoff = now - timedelta(days=7)
+        if created_at < cutoff:
+            await db.delete(user)
+            await db.commit()
+            _error(
+                "ADMIN_REQUEST_EXPIRED",
+                "Your administrator approval request was not approved within 7 days and has been automatically cancelled and cleaned from the database. Please submit a new request.",
+                403,
+            )
+        secs_remaining = max(0, int(((created_at + timedelta(days=7)) - now).total_seconds()))
+        days_left = secs_remaining // 86400
+        hours_left = (secs_remaining % 86400) // 3600
+        _error(
+            "ADMIN_PENDING_APPROVAL",
+            f"Your administrator account is awaiting authorization from an active System Administrator. Request submitted on {created_at.strftime('%Y-%m-%d')} ({days_left}d {hours_left}h remaining before automatic cancellation).",
+            403,
+        )
+
+    user.last_login_ip = client_ip
+    await db.commit()
+
+    await log_audit_event(
+        db,
+        action="ADMIN_LOGIN_BIOMETRIC" if user.role == UserRole.ADMIN else "FARMER_LOGIN_BIOMETRIC",
+        user_id=user.id,
+        ip_address=client_ip,
+        user_agent=user_agent,
+        details={"credential_record_id": str(cred.id), "device_label": cred.device_label},
+    )
+
+    access_token = create_access_token(str(user.id), auth_method="webauthn", role=user.role.value)
+    return _ok({
+        "user": _serialize_user_auth_payload(user),
+        "access_token": access_token,
+        "auth_method": "webauthn",
+    })
+
+
+@router.get("/webauthn/credentials")
+async def list_webauthn_credentials(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Lists registered biometric devices for the authenticated user (never exposes public keys)."""
+    res = await db.execute(
+        select(WebAuthnCredential)
+        .where(WebAuthnCredential.user_id == current_user.id)
+        .order_by(WebAuthnCredential.created_at.desc())
+    )
+    creds = res.scalars().all()
+    return _ok({
+        "credentials": [
+            {
+                "id": str(c.id),
+                "device_label": c.device_label or "Biometric Device",
+                "is_active": c.is_active,
+                "created_at": _format_iso_utc(c.created_at),
+                "last_used_at": _format_iso_utc(c.last_used_at),
+                "revoked_at": _format_iso_utc(c.revoked_at),
+            }
+            for c in creds
+        ]
+    })
+
+
+@router.delete("/webauthn/credentials/{credential_record_id}")
+async def revoke_webauthn_credential(
+    credential_record_id: str,
+    request: Request,
+    authorization: str = Header(None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Revokes a registered biometric passkey device after checking session freshness."""
+    _require_recent_session(authorization, max_age_seconds=1800)
+    try:
+        cid = uuid.UUID(credential_record_id)
+    except (ValueError, TypeError):
+        _error("VALIDATION_ERROR", "Invalid credential ID", 400)
+
+    cred = await db.get(WebAuthnCredential, cid)
+    if not cred or cred.user_id != current_user.id:
+        _error("NOT_FOUND", "Biometric device record not found.", 404)
+
+    if not cred.is_active:
+        return _ok({"revoked": True, "id": str(cred.id), "message": "डिवाइस पहले से बंद है।"})
+
+    cred.is_active = False
+    cred.revoked_at = datetime.utcnow()
+
+    db.add(Notification(
+        user_id=current_user.id,
+        type=NotificationType.SYSTEM_ALERT,
+        message=f"🔒 सुरक्षा सूचना: आपके खाते से फ़िंगरप्रिंट डिवाइस '{cred.device_label}' हटा दिया गया है।",
+    ))
+    await db.commit()
+
+    await log_audit_event(
+        db,
+        action="BIOMETRIC_CREDENTIAL_REVOKED",
+        user_id=current_user.id,
+        ip_address=get_client_ip(request),
+        user_agent=get_user_agent(request),
+        details={"credential_record_id": str(cred.id), "device_label": cred.device_label},
+    )
+
+    return _ok({
+        "revoked": True,
+        "id": str(cred.id),
+        "message": "फ़िंगरप्रिंट डिवाइस सफलतापूर्वक हटा दिया गया है।",
     })

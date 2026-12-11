@@ -54,6 +54,12 @@ components:
         - RATE_LIMITED
         - BLOCKCHAIN_PENDING
         - BLOCKCHAIN_FAILED
+        - BIOMETRIC_CHALLENGE_EXPIRED
+        - BIOMETRIC_VERIFICATION_FAILED
+        - BIOMETRIC_CREDENTIAL_REVOKED
+        - BIOMETRIC_CLONE_DETECTED
+        - BIOMETRIC_ROLE_MISMATCH
+        - BIOMETRIC_ENROLLMENT_TOKEN_INVALID
 
     GeoPolygon:
       type: object
@@ -234,6 +240,129 @@ paths:
       summary: Unlink Google account from authenticated session
       responses:
         '200': { description: Account unlinked successfully }
+
+  /auth/webauthn/register/options:
+    post:
+      summary: Generate WebAuthn registration options for authenticated Farmer or approved Admin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                device_label: { type: string }
+      responses:
+        '200': { description: WebAuthn PublicKeyCredentialCreationOptions + challenge_id }
+
+  /auth/webauthn/register/verify:
+    post:
+      summary: Verify WebAuthn attestation and bind passkey credential to authenticated user
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, credential]
+              properties:
+                challenge_id: { type: string, format: uuid }
+                credential: { type: object }
+                device_label: { type: string }
+      responses:
+        '200': { description: Fingerprint passkey bound to User.id }
+
+  /auth/webauthn/assisted/register/options:
+    post:
+      summary: Generate WebAuthn registration options using a single-use Admin-issued enrollment token
+      security: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enrollment_token]
+              properties:
+                enrollment_token: { type: string }
+      responses:
+        '200': { description: WebAuthn PublicKeyCredentialCreationOptions + challenge_id + farmer preview }
+
+  /auth/webauthn/assisted/register/verify:
+    post:
+      summary: Verify WebAuthn attestation for Admin-assisted farmer biometric enrollment
+      security: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enrollment_token, challenge_id, credential]
+              properties:
+                enrollment_token: { type: string }
+                challenge_id: { type: string, format: uuid }
+                credential: { type: object }
+                device_label: { type: string }
+      responses:
+        '200': { description: Biometric enrolled and authenticated farmer session returned }
+
+  /auth/webauthn/login/options:
+    post:
+      summary: Generate WebAuthn authentication options for 1-tap Farmer or Admin fingerprint login
+      security: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [portal_mode]
+              properties:
+                portal_mode: { type: string, enum: [farmer, admin] }
+                identifier: { type: string, description: Optional email or phone hint }
+      responses:
+        '200': { description: WebAuthn PublicKeyCredentialRequestOptions + challenge_id }
+
+  /auth/webauthn/login/verify:
+    post:
+      summary: Verify WebAuthn assertion, enforce role/approval/quarantine gates, and issue JWT
+      security: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, credential, portal_mode]
+              properties:
+                challenge_id: { type: string, format: uuid }
+                portal_mode: { type: string, enum: [farmer, admin] }
+                credential: { type: object }
+      responses:
+        '200': { description: Authenticated session + user profile }
+
+  /auth/webauthn/credentials:
+    get:
+      summary: List registered biometric passkey devices for authenticated user
+      responses:
+        '200': { description: List of active/revoked biometric device records }
+
+  /auth/webauthn/credentials/{credential_record_id}:
+    delete:
+      summary: Revoke a registered biometric passkey device
+      parameters:
+        - name: credential_record_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Credential revoked }
+
+  /admin/farmers/{farmer_id}/biometric-enrollment-token:
+    post:
+      summary: Generate single-use 10-minute fingerprint setup link/token for an existing verified farmer
+      parameters:
+        - name: farmer_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Single-use enrollment token + expiry }
 
   /auth/me:
     get:

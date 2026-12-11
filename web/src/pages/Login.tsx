@@ -1,11 +1,19 @@
 import { useNavigate, Link } from 'react-router-dom';
 import { useState, useEffect, useRef } from 'react';
 import { api } from '../api';
-import { Sprout, Shield, Phone, Mail, Lock, ArrowRight, CheckCircle2, AlertTriangle, X, ExternalLink, RotateCcw, ShieldAlert, Clock, Sparkles } from 'lucide-react';
+import { Sprout, Shield, Phone, Mail, Lock, ArrowRight, CheckCircle2, AlertTriangle, X, ExternalLink, RotateCcw, ShieldAlert, Clock, Sparkles, Fingerprint, Volume2, Smartphone } from 'lucide-react';
 import { useUserRole } from '../context/RoleContext';
 import { validateIndianMobile, validatePersonName, validateEmail, validatePassword } from '../utils/validators';
 import { initGoogleSignIn, getGoogleClientId, type GoogleCredentialResponse } from '../utils/googleAuth';
 import { AnimatedOtpInput, OtpCountdownTimer } from '../components/common/AnimatedOtpInput';
+import {
+  checkBiometricSupport,
+  mapWebAuthnClientError,
+  runBiometricAuthentication,
+  runBiometricRegistration,
+  speakHindiHint,
+  type BiometricSupportStatus,
+} from '../utils/webauthn';
 
 export default function Login() {
   const navigate = useNavigate();
@@ -30,6 +38,20 @@ export default function Login() {
   // Admin state
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+
+  // Biometric / WebAuthn Fingerprint state
+  const [biometricStatus, setBiometricStatus] = useState<BiometricSupportStatus>({ supported: false, inAppWebView: false });
+  const [biometricLoading, setBiometricLoading] = useState(false);
+  const [enrollPromptUser, setEnrollPromptUser] = useState<{ id: string; name?: string; role: 'farmer' | 'admin' } | null>(null);
+  const [assistedEnrollToken] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('enroll_token');
+  });
+  const [assistedFarmerPreview, setAssistedFarmerPreview] = useState<{ name: string; masked_phone: string } | null>(null);
+  const [assistedChallengeId, setAssistedChallengeId] = useState<string | null>(null);
+  const [assistedOptions, setAssistedOptions] = useState<any>(null);
+  const [assistedLoading, setAssistedLoading] = useState(false);
 
   // Status state
   const [loading, setLoading] = useState(false);
@@ -80,6 +102,199 @@ export default function Login() {
 
     return () => clearTimeout(timer);
   }, [authMode, farmerStep]);
+
+  // Check platform biometric (WebAuthn) capability + load assisted enrollment preview if ?enroll_token= is present
+  useEffect(() => {
+    let active = true;
+    checkBiometricSupport().then((status) => {
+      if (active) setBiometricStatus(status);
+    });
+
+    if (assistedEnrollToken) {
+      setAssistedLoading(true);
+      api.webauthnAssistedRegisterOptions(assistedEnrollToken)
+        .then((res) => {
+          if (!active) return;
+          if (res?.success && res.data) {
+            setAssistedChallengeId(res.data.challenge_id);
+            setAssistedOptions(res.data.options);
+            setAssistedFarmerPreview(res.data.farmer);
+          } else {
+            setError(res?.error?.message || 'फ़िंगरप्रिंट सेटअप लिंक अमान्य या समाप्त हो गया है।');
+          }
+        })
+        .catch((err: any) => {
+          if (!active) return;
+          setError(err.response?.data?.error?.message || err.message || 'फ़िंगरप्रिंट सेटअप लिंक अमान्य या समाप्त हो गया है।');
+        })
+        .finally(() => {
+          if (active) setAssistedLoading(false);
+        });
+    }
+
+    return () => { active = false; };
+  }, [assistedEnrollToken]);
+
+  // Shared post-login session persistence + optional 1-tap fingerprint enrollment prompt
+  const finalizeAuthenticatedSession = async (
+    accessToken: string,
+    userObj: any,
+    targetRole: 'farmer' | 'admin',
+    authMethod: 'otp' | 'google' | 'pwd' | 'webauthn'
+  ) => {
+    localStorage.setItem('access_token', accessToken);
+    localStorage.setItem('user_role', targetRole);
+    if (targetRole === 'farmer') {
+      const p = userObj?.phone || normalizedPhone;
+      const n = userObj?.name || farmerName;
+      if (p) localStorage.setItem('farmer_phone', p);
+      if (n) {
+        localStorage.setItem('farmer_name', n);
+        localStorage.setItem('user_name', n);
+      }
+    } else {
+      localStorage.setItem('user_name', userObj?.name || 'System Administrator');
+    }
+    if (userObj?.avatar_url) {
+      localStorage.setItem('user_avatar', userObj.avatar_url);
+    }
+    await setRole(targetRole);
+
+    if (authMethod === 'webauthn') {
+      if (userObj?.id) localStorage.setItem(`agy_bio_prompted_${userObj.id}`, '1');
+      navigate('/dashboard');
+      return;
+    }
+
+    // For OTP / Google / Password logins: offer 1-tap fingerprint enrollment once per device
+    const uid = userObj?.id || '';
+    const alreadyPrompted = uid ? localStorage.getItem(`agy_bio_prompted_${uid}`) === '1' : false;
+    if (biometricStatus.supported && uid && !alreadyPrompted) {
+      try {
+        const credsRes = await api.webauthnListCredentials();
+        const activeCount = (credsRes?.data?.credentials || []).filter((c) => c.is_active).length;
+        if (activeCount === 0 || !alreadyPrompted) {
+          setEnrollPromptUser({ id: uid, name: userObj?.name, role: targetRole });
+          return;
+        }
+      } catch {
+        // Ignore and navigate cleanly if credential check fails
+      }
+    }
+
+    navigate('/dashboard');
+  };
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // SECTION: FIDO2 / WEBAUTHN FINGERPRINT LOGIN & ENROLLMENT HANDLERS
+  // ──────────────────────────────────────────────────────────────────────────
+  const handleFingerprintLogin = async (portalMode: 'farmer' | 'admin') => {
+    setBiometricLoading(true);
+    setError('');
+    setAdminStatusType(null);
+    setQuarantinedPhone(null);
+
+    try {
+      const identifier = portalMode === 'admin' && email.trim() ? email.trim().toLowerCase() : undefined;
+      const optRes = await api.webauthnLoginOptions(portalMode, identifier);
+      if (!optRes?.success || !optRes.data?.options || !optRes.data?.challenge_id) {
+        setError(optRes?.error?.message || 'फ़िंगरप्रिंट लॉगिन शुरू नहीं हो सका।');
+        return;
+      }
+
+      const assertion = await runBiometricAuthentication(optRes.data.options);
+      const verifyRes = await api.webauthnLoginVerify({
+        challenge_id: optRes.data.challenge_id,
+        portal_mode: portalMode,
+        credential: assertion,
+      });
+
+      if (verifyRes?.success && verifyRes.data?.access_token) {
+        await finalizeAuthenticatedSession(
+          verifyRes.data.access_token,
+          verifyRes.data.user,
+          portalMode,
+          'webauthn'
+        );
+      } else {
+        setError(verifyRes?.error?.message || 'फ़िंगरप्रिंट सत्यापन विफल रहा।');
+      }
+    } catch (err: any) {
+      const resp = err?.response?.data;
+      const code = resp?.error?.code;
+      const qPhone = resp?.error?.details?.quarantined_phone;
+
+      if (code === 'ACCOUNT_DELETED') {
+        if (qPhone) setQuarantinedPhone(qPhone);
+        else checkQuarantineError(err);
+        setError(resp?.error?.message || 'यह खाता 180 दिनों के लिए निष्क्रिय है।');
+      } else if (code === 'ADMIN_REQUEST_EXPIRED' || code === 'APPROVAL_EXPIRED') {
+        setAdminStatusType('expired');
+        setError(resp?.error?.message);
+      } else if (code === 'ADMIN_PENDING_APPROVAL') {
+        setAdminStatusType('pending');
+        setError(resp?.error?.message);
+      } else if (resp?.error?.message) {
+        setError(resp.error.message);
+      } else {
+        setError(mapWebAuthnClientError(err, 'login'));
+      }
+    } finally {
+      setBiometricLoading(false);
+    }
+  };
+
+  const handlePostLoginEnrollFingerprint = async () => {
+    if (!enrollPromptUser) return;
+    setBiometricLoading(true);
+    setError('');
+    try {
+      const optRes = await api.webauthnRegisterOptions();
+      if (!optRes?.success || !optRes.data?.options) {
+        setError(optRes?.error?.message || 'फ़िंगरप्रिंट सेटअप शुरू नहीं हो सका।');
+        return;
+      }
+      const attestation = await runBiometricRegistration(optRes.data.options);
+      const verifyRes = await api.webauthnRegisterVerify({
+        challenge_id: optRes.data.challenge_id,
+        credential: attestation,
+      });
+      if (verifyRes?.success) {
+        localStorage.setItem(`agy_bio_prompted_${enrollPromptUser.id}`, '1');
+        setEnrollPromptUser(null);
+        navigate('/dashboard');
+      } else {
+        setError(verifyRes?.error?.message || 'फ़िंगरप्रिंट सहेजा नहीं जा सका।');
+      }
+    } catch (err: any) {
+      setError(err?.response?.data?.error?.message || mapWebAuthnClientError(err, 'register'));
+    } finally {
+      setBiometricLoading(false);
+    }
+  };
+
+  const handleAssistedEnrollSubmit = async () => {
+    if (!assistedEnrollToken || !assistedChallengeId || !assistedOptions) return;
+    setAssistedLoading(true);
+    setError('');
+    try {
+      const attestation = await runBiometricRegistration(assistedOptions);
+      const res = await api.webauthnAssistedRegisterVerify({
+        enrollment_token: assistedEnrollToken,
+        challenge_id: assistedChallengeId,
+        credential: attestation,
+      });
+      if (res?.success && res.data?.access_token) {
+        await finalizeAuthenticatedSession(res.data.access_token, res.data.user, 'farmer', 'webauthn');
+      } else {
+        setError(res?.error?.message || 'फ़िंगरप्रिंट पंजीकरण विफल रहा।');
+      }
+    } catch (err: any) {
+      setError(err?.response?.data?.error?.message || mapWebAuthnClientError(err, 'register'));
+    } finally {
+      setAssistedLoading(false);
+    }
+  };
 
   // ──────────────────────────────────────────────────────────────────────────
   // SECTION: ACCOUNT RESTORATION HANDLERS (DPDP Act 2023 Sec 6 & 12)
@@ -183,18 +398,7 @@ export default function Login() {
       if (res && res.success && res.data) {
         if (res.data.status === 'AUTHENTICATED' && res.data.access_token) {
           // Flow B: Existing linked farmer account found!
-          localStorage.setItem('access_token', res.data.access_token);
-          localStorage.setItem('user_role', 'farmer');
-          if (res.data.user?.phone) localStorage.setItem('farmer_phone', res.data.user.phone);
-          if (res.data.user?.name) {
-            localStorage.setItem('farmer_name', res.data.user.name);
-            localStorage.setItem('user_name', res.data.user.name);
-          }
-          if (res.data.user?.avatar_url) {
-            localStorage.setItem('user_avatar', res.data.user.avatar_url);
-          }
-          await setRole('farmer');
-          navigate('/dashboard');
+          await finalizeAuthenticatedSession(res.data.access_token, res.data.user, 'farmer', 'google');
         } else if (res.data.status === 'REQUIRES_PHONE_LINKING' && res.data.linking_ticket) {
           // Flow C: First-time Google user -> request mobile number + OTP
           setLinkingTicket(res.data.linking_ticket);
@@ -274,18 +478,7 @@ export default function Login() {
       });
 
       if (res && res.success && res.data?.access_token) {
-        localStorage.setItem('access_token', res.data.access_token);
-        localStorage.setItem('user_role', 'farmer');
-        if (res.data.user?.phone) localStorage.setItem('farmer_phone', res.data.user.phone);
-        if (res.data.user?.name) {
-          localStorage.setItem('farmer_name', res.data.user.name);
-          localStorage.setItem('user_name', res.data.user.name);
-        }
-        if (res.data.user?.avatar_url) {
-          localStorage.setItem('user_avatar', res.data.user.avatar_url);
-        }
-        await setRole('farmer');
-        navigate('/dashboard');
+        await finalizeAuthenticatedSession(res.data.access_token, res.data.user, 'farmer', 'google');
       } else {
         setError(res?.error?.message || 'खाता जोड़ने में त्रुटि हुई (Failed to link account).');
       }
@@ -370,16 +563,7 @@ export default function Login() {
       });
 
       if (res && res.data && res.data.access_token) {
-        localStorage.setItem('access_token', res.data.access_token);
-        localStorage.setItem('user_role', 'farmer');
-        localStorage.setItem('farmer_phone', normalizedPhone);
-        localStorage.setItem('farmer_name', farmerName);
-        localStorage.setItem('user_name', farmerName);
-        if (res.data.user?.avatar_url) {
-          localStorage.setItem('user_avatar', res.data.user.avatar_url);
-        }
-        await setRole('farmer');
-        navigate('/dashboard');
+        await finalizeAuthenticatedSession(res.data.access_token, res.data.user, 'farmer', 'otp');
       } else {
         setError('Verification succeeded but no session token was received.');
       }
@@ -420,14 +604,7 @@ export default function Login() {
     try {
       const res = await api.login({ email: cleanEmail, password });
       if (res && res.data && res.data.access_token) {
-        localStorage.setItem('access_token', res.data.access_token);
-        localStorage.setItem('user_role', 'admin');
-        localStorage.setItem('user_name', (res.data as any)?.user?.name || 'System Administrator');
-        if ((res.data as any)?.user?.avatar_url) {
-          localStorage.setItem('user_avatar', (res.data as any).user.avatar_url);
-        }
-        await setRole('admin');
-        navigate('/dashboard');
+        await finalizeAuthenticatedSession(res.data.access_token, (res.data as any)?.user, 'admin', 'pwd');
       } else {
         setError('Login succeeded but session token is missing.');
       }
@@ -436,9 +613,9 @@ export default function Login() {
       const code = resp?.error?.code;
       const msg = resp?.error?.message || err.message || 'Invalid administrator credentials.';
 
-      if (code === 'APPROVAL_EXPIRED') {
+      if (code === 'APPROVAL_EXPIRED' || code === 'ADMIN_REQUEST_EXPIRED') {
         setAdminStatusType('expired');
-      } else if (code === 'FORBIDDEN' && msg.includes('pending authorization')) {
+      } else if (code === 'ADMIN_PENDING_APPROVAL' || (code === 'FORBIDDEN' && msg.includes('pending authorization'))) {
         setAdminStatusType('pending');
       }
 
@@ -475,7 +652,8 @@ export default function Login() {
           <p className="text-xs text-slate-500 mt-0.5">PMFBY Crop Intelligence &amp; Agronomic Governance</p>
         </div>
 
-        {/* Dual Mode Switcher */}
+        {/* Dual Mode Switcher (hidden during assisted setup or post-login enrollment prompt) */}
+        {!assistedEnrollToken && !enrollPromptUser && (
         <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-2xl mb-6 text-xs font-semibold">
           <button
             type="button"
@@ -502,6 +680,7 @@ export default function Login() {
             <span>Admin Console</span>
           </button>
         </div>
+        )}
 
         {infoBanner && (
           <div className="mb-4 text-xs text-amber-900 bg-amber-50 p-3.5 rounded-xl border border-amber-200 flex items-start justify-between gap-2 animate-in fade-in duration-200">
@@ -580,15 +759,163 @@ export default function Login() {
         )}
 
         {/* ═══════════════════════════════════════════════════════════════════
-            FARMER LOGIN: GOOGLE OAUTH + FREE 2-STEP OTP FLOW
+            ADMIN-ASSISTED 1-TAP BIOMETRIC SETUP (?enroll_token=...)
            ═══════════════════════════════════════════════════════════════════ */}
-        {authMode === 'farmer' && (
+        {assistedEnrollToken && !enrollPromptUser && (
+          <div className="space-y-4 animate-in fade-in duration-200">
+            <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 space-y-2 text-center">
+              <div className="w-14 h-14 mx-auto rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-md">
+                <Fingerprint size={30} />
+              </div>
+              <h2 className="text-base font-extrabold text-emerald-950">
+                अपना अंगूठा जोड़ें (1-Tap Fingerprint Setup)
+              </h2>
+              {assistedFarmerPreview ? (
+                <p className="text-xs text-emerald-900 font-semibold">
+                  किसान: <strong>{assistedFarmerPreview.name}</strong> ({assistedFarmerPreview.masked_phone})
+                </p>
+              ) : (
+                <p className="text-xs text-emerald-800">खाता सत्यापित किया जा रहा है...</p>
+              )}
+              <button
+                type="button"
+                onClick={() => speakHindiHint('कृपया नीचे दिए गए हरे बटन को दबाएं और अपने फोन के सेंसर पर अपना अंगूठा लगाएं।')}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white border border-emerald-300 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 cursor-pointer"
+              >
+                <Volume2 size={13} />
+                <span>आवाज़ में सुनें (Listen in Hindi)</span>
+              </button>
+            </div>
+
+            {biometricStatus.inAppWebView && !biometricStatus.supported && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1">
+                <p className="font-bold">⚠️ कृपया Chrome या Safari में खोलें</p>
+                <p className="text-[11px]">WhatsApp या इन-ऐप ब्राउज़र में फ़िंगरप्रिंट लॉक काम नहीं करता। ऊपर दाईं ओर ⋮ दबाकर "Open in Chrome" चुनें।</p>
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={assistedLoading || !assistedOptions || !biometricStatus.supported}
+              onClick={handleAssistedEnrollSubmit}
+              className="w-full py-4 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-lg shadow-emerald-700/25 flex items-center justify-center gap-2.5 disabled:opacity-50 cursor-pointer"
+            >
+              <Fingerprint size={22} />
+              <span>{assistedLoading ? 'जोड़ा जा रहा है...' : 'अंगूठा जोड़ें व प्रवेश करें (Register Fingerprint)'}</span>
+            </button>
+
+            <Link
+              to="/login"
+              onClick={() => { window.history.replaceState({}, '', '/login'); }}
+              className="block text-center text-xs text-slate-500 hover:text-slate-800 font-semibold"
+            >
+              सामान्य लॉगिन पर वापस जाएं (Back to Login)
+            </Link>
+          </div>
+        )}
+
+        {/* ═══════════════════════════════════════════════════════════════════
+            POST-LOGIN 1-TAP FINGERPRINT ENROLLMENT PROMPT (EXISTING & NEW USERS)
+           ═══════════════════════════════════════════════════════════════════ */}
+        {enrollPromptUser && (
+          <div className="space-y-4 animate-in fade-in duration-200">
+            <div className="p-5 rounded-2xl bg-gradient-to-br from-emerald-50 to-teal-50 border border-emerald-200 text-center space-y-2.5">
+              <div className="w-14 h-14 mx-auto rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-md">
+                <Fingerprint size={30} />
+              </div>
+              <h2 className="text-base font-extrabold text-slate-900">
+                {enrollPromptUser.role === 'admin'
+                  ? 'Enable 1-Tap Admin Fingerprint Login?'
+                  : 'बिना नंबर और OTP के लॉगिन चालू करें?'}
+              </h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {enrollPromptUser.role === 'admin'
+                  ? 'Bind this device’s Windows Hello / Touch ID / Fingerprint so you can sign in to the Admin Console with one tap.'
+                  : 'अगली बार आपको मोबाइल नंबर या OTP डालने की ज़रूरत नहीं पड़ेगी — बस एक बार अंगूठा लगाकर तुरंत लॉगिन करें।'}
+              </p>
+              {enrollPromptUser.role === 'farmer' && (
+                <button
+                  type="button"
+                  onClick={() => speakHindiHint('अगली बार बिना नंबर और ओटीपी के सीधे अंगूठे से लॉगिन करने के लिए हरे बटन को दबाएं।')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white border border-emerald-300 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 cursor-pointer"
+                >
+                  <Volume2 size={13} />
+                  <span>सुनें (Listen)</span>
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={biometricLoading}
+              onClick={handlePostLoginEnrollFingerprint}
+              className="w-full py-3.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-md flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+            >
+              <Fingerprint size={20} />
+              <span>{biometricLoading ? 'सहेजा जा रहा है...' : 'हाँ, अंगूठा जोड़ें (Enable Fingerprint)'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={biometricLoading}
+              onClick={() => {
+                localStorage.setItem(`agy_bio_prompted_${enrollPromptUser.id}`, '1');
+                setEnrollPromptUser(null);
+                navigate('/dashboard');
+              }}
+              className="w-full py-2.5 px-4 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 font-semibold text-xs cursor-pointer"
+            >
+              अभी नहीं, डैशबोर्ड पर जाएं (Skip for Now)
+            </button>
+          </div>
+        )}
+
+        {/* ═══════════════════════════════════════════════════════════════════
+            FARMER LOGIN: FINGERPRINT + GOOGLE OAUTH + FREE 2-STEP OTP FLOW
+           ═══════════════════════════════════════════════════════════════════ */}
+        {!assistedEnrollToken && !enrollPromptUser && authMode === 'farmer' && (
           <>
             {/* ─────────────────────────────────────────────────────────────
                 STEP 1: NORMAL LOGIN (Google Button + Mobile OTP Inputs)
                ───────────────────────────────────────────────────────────── */}
             {farmerStep === 'details' && (
               <div className="space-y-4">
+                {/* 1-Tap Fingerprint Login for Returning Farmers (Zero Typing) */}
+                {biometricStatus.supported ? (
+                  <div className="p-3.5 rounded-2xl bg-gradient-to-br from-emerald-50 via-teal-50/70 to-white border border-emerald-200 space-y-2.5 shadow-2xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-emerald-900 flex items-center gap-1.5">
+                        <Smartphone size={13} className="text-emerald-700" />
+                        <span>बिना नंबर व OTP के तुरंत प्रवेश (Illiterate-Friendly)</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => speakHindiHint('अंगूठे से लॉगिन करने के लिए हरे बटन को दबाएं और फोन के सेंसर पर अपना अंगूठा लगाएं।')}
+                        className="p-1.5 rounded-lg bg-white border border-emerald-200 text-emerald-700 hover:bg-emerald-100 cursor-pointer"
+                        title="हिंदी निर्देश सुनें (Listen in Hindi)"
+                      >
+                        <Volume2 size={13} />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={biometricLoading}
+                      onClick={() => handleFingerprintLogin('farmer')}
+                      className="w-full py-3.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-extrabold text-sm shadow-md shadow-emerald-700/20 flex items-center justify-center gap-2.5 transition-all disabled:opacity-50 cursor-pointer"
+                    >
+                      <Fingerprint size={21} />
+                      <span>{biometricLoading ? 'अंगूठा जाँचा जा रहा है...' : 'अंगूठे से लॉगिन करें (Fingerprint Login)'}</span>
+                    </button>
+                    <p className="text-[10px] text-emerald-800/80 text-center">
+                      पहले से जुड़ा खाता सीधे खुलेगा • पहली बार आने पर नीचे OTP/Google से पंजीकरण करें
+                    </p>
+                  </div>
+                ) : biometricStatus.inAppWebView ? (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                    <strong>💡 अंगूठे से लॉगिन के लिए:</strong> कृपया इस पेज को <strong>Chrome</strong> या <strong>Safari</strong> ब्राउज़र में खोलें।
+                  </div>
+                ) : null}
+
                 {/* Real Google OAuth Button */}
                 <div className="relative w-full">
                   {/* Invisible GIS layer for official Google OAuth pop-up */}
@@ -955,7 +1282,7 @@ export default function Login() {
         {/* ═══════════════════════════════════════════════════════════════════
             ADMIN LOGIN FORM
            ═══════════════════════════════════════════════════════════════════ */}
-        {authMode === 'admin' && (
+        {!assistedEnrollToken && !enrollPromptUser && authMode === 'admin' && (
           <form onSubmit={handleAdminLogin} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">Admin Email Address</label>
@@ -1001,6 +1328,18 @@ export default function Login() {
                 </>
               )}
             </button>
+
+            {biometricStatus.supported && (
+              <button
+                type="button"
+                disabled={biometricLoading || loading}
+                onClick={() => handleFingerprintLogin('admin')}
+                className="w-full bg-sky-50 hover:bg-sky-100 text-sky-900 border border-sky-300 font-bold py-3 rounded-xl text-xs md:text-sm transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+              >
+                <Fingerprint size={18} className="text-sky-700" />
+                <span>{biometricLoading ? 'Verifying Passkey...' : 'Login with Fingerprint / Passkey'}</span>
+              </button>
+            )}
 
             {/* Request Admin Access Link */}
             <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80 text-center text-xs">

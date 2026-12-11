@@ -12,11 +12,18 @@ import {
   Trash2,
   Key,
   Info,
-  X
+  X,
+  Fingerprint,
+  Smartphone
 } from 'lucide-react';
 import { api, type Farm } from '../api';
 import { useUserRole, DEFAULT_AVATAR } from '../context/RoleContext';
 import { initGoogleSignIn } from '../utils/googleAuth';
+import {
+  checkBiometricSupport,
+  mapWebAuthnClientError,
+  runBiometricRegistration,
+} from '../utils/webauthn';
 
 const AVATAR_PRESETS = [
   { label: 'किसान', url: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=128&q=80&fm=webp' },
@@ -40,6 +47,20 @@ export default function Profile() {
   const [googleUnlinkLoading, setGoogleUnlinkLoading] = useState(false);
   const [isGoogleLinkRendered, setIsGoogleLinkRendered] = useState(false);
   const googleLinkBtnRef = useRef<HTMLDivElement>(null);
+
+  // WebAuthn Fingerprint Device Management state
+  const [biometricSupported, setBiometricSupported] = useState(false);
+  const [biometricDevices, setBiometricDevices] = useState<Array<{
+    id: string;
+    device_label: string;
+    is_active: boolean;
+    created_at: string | null;
+    last_used_at: string | null;
+    revoked_at: string | null;
+  }>>([]);
+  const [biometricLoading, setBiometricLoading] = useState(false);
+  const [biometricError, setBiometricError] = useState<string | null>(null);
+  const [biometricRequiresRelogin, setBiometricRequiresRelogin] = useState(false);
 
   // Farmer Account Deletion modal & OTP state
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -103,7 +124,75 @@ export default function Profile() {
 
   useEffect(() => {
     loadUserProfile();
+    checkBiometricSupport().then((st) => setBiometricSupported(st.supported));
+    loadBiometricDevices();
   }, []);
+
+  const loadBiometricDevices = async () => {
+    try {
+      const res = await api.webauthnListCredentials();
+      if (res?.success && res.data?.credentials) {
+        setBiometricDevices(res.data.credentials);
+      }
+    } catch {
+      // Ignore if session offline
+    }
+  };
+
+  const handleAddThisDeviceFingerprint = async () => {
+    setBiometricLoading(true);
+    setBiometricError(null);
+    setBiometricRequiresRelogin(false);
+    try {
+      const optRes = await api.webauthnRegisterOptions();
+      if (!optRes?.success || !optRes.data?.options) {
+        setBiometricError(optRes?.error?.message || 'फ़िंगरप्रिंट सेटअप शुरू नहीं हो सका।');
+        return;
+      }
+      const attestation = await runBiometricRegistration(optRes.data.options);
+      const verifyRes = await api.webauthnRegisterVerify({
+        challenge_id: optRes.data.challenge_id,
+        credential: attestation,
+      });
+      if (verifyRes?.success) {
+        if (userData?.id) localStorage.setItem(`agy_bio_prompted_${userData.id}`, '1');
+        setSaveMessage(verifyRes.data?.message || 'फ़िंगरप्रिंट डिवाइस सफलतापूर्वक जुड़ गया है!');
+        setTimeout(() => setSaveMessage(null), 4500);
+        await loadBiometricDevices();
+      } else {
+        setBiometricError(verifyRes?.error?.message || 'फ़िंगरप्रिंट पंजीकरण विफल रहा।');
+      }
+    } catch (err: any) {
+      const code = err?.response?.data?.error?.code;
+      if (code === 'STEPUP_REQUIRED') setBiometricRequiresRelogin(true);
+      setBiometricError(err?.response?.data?.error?.message || mapWebAuthnClientError(err, 'register'));
+    } finally {
+      setBiometricLoading(false);
+    }
+  };
+
+  const handleRevokeFingerprintDevice = async (credId: string, label: string) => {
+    if (!window.confirm(`क्या आप वाकई डिवाइस "${label}" का फ़िंगरप्रिंट लॉगिन हटाना चाहते हैं?`)) return;
+    setBiometricLoading(true);
+    setBiometricError(null);
+    setBiometricRequiresRelogin(false);
+    try {
+      const res = await api.webauthnRevokeCredential(credId);
+      if (res?.success) {
+        setSaveMessage(res.data?.message || 'डिवाइस हटा दिया गया है।');
+        setTimeout(() => setSaveMessage(null), 4000);
+        await loadBiometricDevices();
+      } else {
+        setBiometricError(res?.error?.message || 'डिवाइस हटाया नहीं जा सका।');
+      }
+    } catch (err: any) {
+      const code = err?.response?.data?.error?.code;
+      if (code === 'STEPUP_REQUIRED') setBiometricRequiresRelogin(true);
+      setBiometricError(err?.response?.data?.error?.message || 'डिवाइस हटाने में समस्या आई।');
+    } finally {
+      setBiometricLoading(false);
+    }
+  };
 
   // Initialize GIS button for account linking if not linked
   useEffect(() => {
@@ -536,6 +625,105 @@ export default function Profile() {
                         {googleLinking ? 'जोड़ रहे हैं...' : '🔗 Link Google Account'}
                       </button>
                     )}
+                  </div>
+                )}
+              </div>
+
+              {/* Fingerprint / Biometric Passkey Security */}
+              <div className="p-4 bg-emerald-50/50 rounded-2xl border border-emerald-200/80 space-y-3 text-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-3">
+                    <div className="w-8 h-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                      <Fingerprint size={17} />
+                    </div>
+                    <div>
+                      <span className="font-bold text-slate-900 block">
+                        फ़िंगरप्रिंट लॉगिन व डिवाइस सुरक्षा (Fingerprint Passkeys)
+                      </span>
+                      <span className="text-slate-600 text-[11px]">
+                        {role === 'admin'
+                          ? 'Enable 1-tap hardware-backed biometric sign-in for this Admin Console.'
+                          : 'बिना मोबाइल नंबर या OTP डाले 1-टैप में लॉगिन करें। आपका फ़िंगरप्रिंट केवल आपके फ़ोन में सुरक्षित रहता है।'}
+                      </span>
+                    </div>
+                  </div>
+                  {biometricSupported ? (
+                    <button
+                      type="button"
+                      disabled={biometricLoading}
+                      onClick={handleAddThisDeviceFingerprint}
+                      className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Fingerprint size={14} />
+                      <span>{biometricLoading ? 'प्रक्रिया जारी...' : 'इस डिवाइस का अंगूठा जोड़ें'}</span>
+                    </button>
+                  ) : (
+                    <span className="text-[11px] font-semibold text-slate-500 bg-white px-2.5 py-1 rounded-lg border border-slate-200 shrink-0">
+                      Browser sensor unavailable
+                    </span>
+                  )}
+                </div>
+
+                {biometricError && (
+                  <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 space-y-1.5">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                      <span>{biometricError}</span>
+                    </div>
+                    {biometricRequiresRelogin && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          localStorage.removeItem('access_token');
+                          window.location.href = '/login';
+                        }}
+                        className="text-[11px] font-bold text-red-800 underline cursor-pointer"
+                      >
+                        दोबारा लॉगिन करें (Re-Login Now) &rarr;
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {biometricDevices.length > 0 && (
+                  <div className="space-y-2 pt-2 border-t border-emerald-200/70">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      पंजीकृत डिवाइस ({biometricDevices.filter((d) => d.is_active).length} सक्रिय)
+                    </p>
+                    {biometricDevices.map((dev) => (
+                      <div
+                        key={dev.id}
+                        className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${
+                          dev.is_active ? 'bg-white border-slate-200' : 'bg-slate-100/70 border-slate-200 opacity-70'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Smartphone size={15} className={dev.is_active ? 'text-emerald-600 shrink-0' : 'text-slate-400 shrink-0'} />
+                          <div className="min-w-0">
+                            <span className="font-bold text-slate-900 block truncate">{dev.device_label}</span>
+                            <span className="text-[10px] text-slate-500 block">
+                              {dev.is_active
+                                ? `जुड़ा: ${dev.created_at ? dev.created_at.split('T')[0] : 'Active'}${dev.last_used_at ? ` • अंतिम उपयोग: ${dev.last_used_at.split('T')[0]}` : ''}`
+                                : `हटाया गया (Revoked: ${dev.revoked_at ? dev.revoked_at.split('T')[0] : ''})`}
+                            </span>
+                          </div>
+                        </div>
+                        {dev.is_active ? (
+                          <button
+                            type="button"
+                            disabled={biometricLoading}
+                            onClick={() => handleRevokeFingerprintDevice(dev.id, dev.device_label)}
+                            className="text-[11px] font-bold text-rose-700 hover:text-rose-900 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-2.5 py-1 rounded-lg transition-colors shrink-0 cursor-pointer"
+                          >
+                            हटाएं (Revoke)
+                          </button>
+                        ) : (
+                          <span className="text-[10px] font-bold text-slate-500 px-2 py-0.5 rounded-full bg-slate-200">
+                            निष्क्रिय
+                          </span>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>

@@ -1,6 +1,6 @@
 import uuid
 import enum
-from sqlalchemy import Column, String, Float, ForeignKey, DateTime, Enum as SQLEnum, Text, Boolean, LargeBinary, Date, JSON
+from sqlalchemy import Column, String, Float, Integer, ForeignKey, DateTime, Enum as SQLEnum, Text, Boolean, LargeBinary, Date, JSON
 from sqlalchemy.dialects.postgresql import UUID, JSONB, ARRAY
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -88,6 +88,7 @@ class User(Base):
     restored_by_id = Column(UUID(as_uuid=True), nullable=True)
     
     farms = relationship("Farm", back_populates="owner", foreign_keys="Farm.user_id")
+    webauthn_credentials = relationship("WebAuthnCredential", back_populates="user", foreign_keys="WebAuthnCredential.user_id")
 
 class Farm(Base):
     __tablename__ = "farms"
@@ -228,5 +229,53 @@ class AuditLog(Base):
     user_agent = Column(Text, nullable=True)
     details = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=func.now(), index=True)
+
+
+class WebAuthnCredential(Base):
+    """Stores FIDO2/WebAuthn public keys per user (never stores raw biometric data)."""
+    __tablename__ = "webauthn_credentials"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    credential_id = Column(String(512), unique=True, index=True, nullable=False)
+    public_key = Column(LargeBinary, nullable=False)
+    sign_count = Column(Integer, default=0, nullable=False)
+    transports = Column(JSON, nullable=True)
+    aaguid = Column(String(64), nullable=True)
+    device_label = Column(String(120), nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False, index=True)
+    created_at = Column(DateTime, default=func.now())
+    last_used_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime, nullable=True)
+
+    user = relationship("User", back_populates="webauthn_credentials", foreign_keys=[user_id])
+
+
+class WebAuthnChallenge(Base):
+    """Single-use, short-lived cryptographic challenge for WebAuthn ceremonies."""
+    __tablename__ = "webauthn_challenges"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    challenge = Column(String(256), unique=True, index=True, nullable=False)
+    ceremony = Column(String(32), nullable=False)  # register | assisted_register | login
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    expected_role = Column(String(20), nullable=True)  # farmer | admin
+    expires_at = Column(DateTime, nullable=False, index=True)
+    consumed_at = Column(DateTime, nullable=True)
+    ip_address = Column(String(45), nullable=True)
+    created_at = Column(DateTime, default=func.now())
+
+
+class BiometricEnrollmentToken(Base):
+    """Single-use 10-minute Admin-issued token for assisted illiterate farmer biometric enrollment."""
+    __tablename__ = "biometric_enrollment_tokens"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    token_hash = Column(String(128), unique=True, index=True, nullable=False)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_by_admin_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    consumed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=func.now())
 
 
